@@ -77,6 +77,24 @@ jobs:
           if [ -r "$HID" ] && [ ! -f iokit/Kernel/arm/hid/IOHIDUsageTables.h ]; then
             cp "$HID" iokit/Kernel/arm/hid/IOHIDUsageTables.h
           fi
+          # The private OEM firmware headers are not public. The GPU firmware
+          # probe they feed is diagnostic and disabled unless boot-arg
+          # houji_gpu_fw_mem_probe=1 is set. Generate zero-filled stubs so
+          # the kernel still compiles; on a normal boot they are never used.
+          FWDIR=dxb/xnu/iokit/Kernel/houji-ufs-root
+          for hdr in HoujiGmuFirmwareImage.h HoujiCpFirmwareImages.h HoujiFirmware.h HoujiFirmwareGpt.h; do
+            if ! find dxb/xnu -name "$hdr" | grep -q .; then
+              sym="g${hdr%.h}"; sym="${sym#g}"
+              # derive a plausible array symbol
+              case "$hdr" in
+                HoujiGmuFirmwareImage.h) arr='static const unsigned char gHoujiGmuFirmwareImage[1]={0};' ;;
+                HoujiCpFirmwareImages.h) arr='static const unsigned char gHoujiCpFirmwareImage[1]={0};' ;;
+                *) arr='static const unsigned char gHoujiFwStub[1]={0};' ;;
+              esac
+              printf '#pragma once\n%s\n' "$arr" > "$FWDIR/$hdr"
+              echo "stub: $hdr"
+            fi
+          done
           cd "$GITHUB_WORKSPACE"
 
       - name: Clear darwin-xnu-build patches (already applied in assembled tree)
