@@ -1,0 +1,120 @@
+name: build-sm8650-xnu
+
+# Build the SM8650 XNU 8796.141.3 kernel with the houji (Xiaomi 14) patches
+# and overlay. This is the same SWEET config path raphael uses, but with the
+# SM8650 platform patches that make XNU boot on Snapdragon 8 Gen 3.
+#
+# Produces artifact "sm8650-kernel" containing kernel.macho.
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  kernel:
+    runs-on: macos-15
+    timeout-minutes: 240
+    env:
+      MACOS_VERSION: "13.5"
+      MACHINE_CONFIG: SWEET
+      KERNEL_CONFIG: DEVELOPMENT
+
+    steps:
+      - name: Checkout houji (SM8650 kernel patch + overlay)
+        uses: actions/checkout@v4
+        with:
+          repository: lonzzi/UniXNU-houji
+          ref: main
+          path: port
+
+      - name: Host dependencies
+        run: |
+          brew install jq gum bash cmake ninja
+          printf '#!/bin/sh\nexit 0\n' | sudo tee /usr/local/bin/xcodes >/dev/null
+          sudo chmod +x /usr/local/bin/xcodes
+          XC=$(ls -d /Applications/Xcode_*.app | sort -V | head -1)
+          echo "DEVELOPER_DIR=$XC/Contents/Developer" >> "$GITHUB_ENV"
+          sudo xcode-select -s "$XC"
+          xcodebuild -version
+          xcrun --find iig
+          xcrun --sdk iphoneos --show-sdk-version
+
+      - name: Fetch darwin-xnu-build at pinned commit
+        env:
+          DXB_SHA: 663906528d1cd5ea8fde7de6f16de73db9511549
+        run: |
+          git init -q dxb
+          git -C dxb fetch -q --depth 1 "https://github.com/blacktop/darwin-xnu-build" "$DXB_SHA"
+          git -C dxb checkout -q FETCH_HEAD
+          sed -i '' 's/ARCHS="x86_64 arm64e" VALID_ARCHS="x86_64 arm64e"/ARCHS="x86_64 arm64e arm64" VALID_ARCHS="x86_64 arm64e arm64"/' dxb/build.sh
+          grep -q 'VALID_ARCHS="x86_64 arm64e arm64"' dxb/build.sh && echo "arm64 enabled in build.sh"
+
+      - name: Assemble SM8650 XNU tree (xnu-8796.141.3 + houji patch + overlay)
+        env:
+          XNU_REV: 1b191cb58250d0705d8a51287127505aa4bc0789
+        run: |
+          set -e
+          git clone --filter=blob:none --no-checkout https://github.com/apple-oss-distributions/xnu.git xnu-src
+          mkdir -p dxb/xnu
+          git -C xnu-src archive "$XNU_REV" | tar -x -C dxb/xnu
+          cd dxb/xnu
+          git apply /dev/null 2>/dev/null || true   # ensure git context exists? no-op
+          # xnu-src archive has no .git; init one so `git apply` and build.sh work
+          git init -q
+          git add -A
+          git -c user.email=ci@local -c user.name=ci commit -qm "xnu-8796.141.3 base"
+          git apply --check "$GITHUB_WORKSPACE/port/kernel/patches/local.patch"
+          git apply "$GITHUB_WORKSPACE/port/kernel/patches/local.patch"
+          cp -a "$GITHUB_WORKSPACE/port/kernel/overlay"/. ./
+          echo "=== assembled tree ==="
+          ls config/MASTER.arm64.sweet
+          echo "files: $(find . -type f | wc -l)"
+          # Need an IOHIDUsageTables.h from the SDK (build.sh does this too, but do it early)
+          SDK=$(xcrun --sdk macosx --show-sdk-path)
+          HID="$SDK/System/Library/Frameworks/Kernel.framework/Headers/IOKit/hid/IOHIDUsageTables.h"
+          if [ -r "$HID" ] && [ ! -f iokit/Kernel/arm/hid/IOHIDUsageTables.h ]; then
+            cp "$HID" iokit/Kernel/arm/hid/IOHIDUsageTables.h
+          fi
+          cd "$GITHUB_WORKSPACE"
+
+      - name: Clear darwin-xnu-build patches (already applied in assembled tree)
+        run: |
+          # build.sh applies every patches/*.patch to dxb/xnu; our tree already
+          # has the houji patch applied. Empty the dir so nothing is re-applied.
+          find dxb/patches -maxdepth 1 -name '*.patch' -delete
+          find dxb/patches -maxdepth 1 -name '*.sh' -delete
+          echo "remaining patches: $(find dxb/patches -name '*.patch' | wc -l)"
+
+      - name: Build XNU 8796 (SWEET, SM8650 tree)
+        working-directory: dxb
+        env:
+          MAKEFLAGS: '-k'
+          MACHINE_CONFIG: SWEET
+          KERNEL_CONFIG: DEVELOPMENT
+        run: bash build.sh
+
+      - name: Stage kernel.macho
+        run: |
+          set -e
+          mkdir -p out
+          K=""
+          while IFS= read -r f; do
+            sz=$(wc -c < "$f" | tr -d ' ')
+            [ "$sz" -gt 2000000 ] || continue
+            magic=$(od -An -tx1 -N4 "$f" | tr -d ' \n')
+            if [ "$magic" = "cffaedfe" ]; then K="$f"; break; fi
+          done < <(find dxb -type f -name 'kernel*' 2>/dev/null)
+          [ -n "$K" ] || { echo "no Mach-O kernel found" >&2; exit 1; }
+          echo "picked: $K"
+          cp "$K" out/kernel.macho
+          ls -lh out/kernel.macho
+          # sanity: houji patch markers present
+          strings -a out/kernel.macho | grep -F 'HOUJI' | head -5 || true
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: sm8650-kernel
+          path: out/kernel.macho
+          if-no-files-found: error
