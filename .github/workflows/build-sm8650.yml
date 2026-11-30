@@ -89,7 +89,7 @@ jobs:
               # derive a plausible array symbol
               case "$hdr" in
                 HoujiGmuFirmwareImage.h) arr='static const unsigned char gHoujiGmuFirmwareImage[1]={0};' ;;
-                HoujiCpFirmwareImages.h) arr='static const unsigned char gHoujiCpFirmwareImage[1]={0};' ;;
+                HoujiCpFirmwareImages.h) arr='static const unsigned char gHoujiSqeFirmwareImage[1]={0}; static const unsigned char gHoujiAqeFirmwareImage[1]={0};' ;;
                 *) arr='static const unsigned char gHoujiFwStub[1]={0};' ;;
               esac
               printf '#pragma once\n%s\n' "$arr" > "$FWDIR/$hdr"
